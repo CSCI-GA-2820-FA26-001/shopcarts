@@ -29,6 +29,13 @@ spec:
   workspaces:
     - name: pipeline-workspace
       description: The shared workspace (pipeline-pvc) that holds the source code
+  results:
+    - name: IMAGE_DIGEST
+      description: The digest of the image that build pushed
+      value: $(tasks.build.results.IMAGE_DIGEST)
+    - name: IMAGE_URL
+      description: The full name of the image that build pushed
+      value: $(tasks.build.results.IMAGE_URL)
   tasks:
     # Empties the workspace, which keeps the files of the last run,
     # and shows what this run will build
@@ -56,10 +63,101 @@ spec:
         steps:
           - name: clean-workspace
             image: quay.io/rofrano/python:3.12-slim
+            env:
+              - name: PIPELINE_GIT_REPO
+                value: $(params.GIT_REPO)
+              - name: PIPELINE_GIT_REF
+                value: $(params.GIT_REF)
+              - name: PIPELINE_IMAGE_NAME
+                value: $(params.IMAGE_NAME)
             script: |
               #!/bin/sh
               set -e
-              echo "Building $(params.GIT_REPO) at $(params.GIT_REF) into $(params.IMAGE_NAME)"
+              printf "Building %s at %s into %s\n" "$PIPELINE_GIT_REPO" "$PIPELINE_GIT_REF" "$PIPELINE_IMAGE_NAME"
               echo "Removing the files of the last run from $(workspaces.source.path)"
               find "$(workspaces.source.path)" -mindepth 1 -delete
               ls -la "$(workspaces.source.path)"
+    # Clones the source code into the workspace for the tasks after it
+    - name: clone
+      runAfter:
+        - init
+      taskRef:
+        kind: Task
+        name: clone-source
+      params:
+        - name: url
+          value: $(params.GIT_REPO)
+        - name: revision
+          value: $(params.GIT_REF)
+      workspaces:
+        - name: output
+          workspace: pipeline-workspace
+    # Checks the source code, in parallel with the unit tests (#58)
+    - name: lint
+      runAfter:
+        - clone
+      taskRef:
+        kind: Task
+        name: lint
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+    # Runs the unit tests with coverage, in parallel with lint (#58)
+    - name: tests
+      runAfter:
+        - clone
+      taskRef:
+        kind: Task
+        name: tests
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+    # Builds the Dockerfile and pushes the image to IMAGE_NAME (#66), only
+    # when both lint and tests pass. The deploy task (#100) deploys the exact
+    # image with $(tasks.build.results.IMAGE_DIGEST).
+    - name: build
+      runAfter:
+        - lint
+        - tests
+      taskRef:
+        # The buildah Task that ships with OpenShift Pipelines
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: buildah
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: IMAGE
+          value: $(params.IMAGE_NAME)
+        - name: DOCKERFILE
+          value: ./Dockerfile
+        - name: CONTEXT
+          value: .
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+    - name: deploy
+      runAfter:
+        - build
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: openshift-client
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: SCRIPT
+          value: |
+            #!/bin/sh
+            set -eu
+            cd /workspace/manifest_dir
+            sh .tekton/scripts/deploy.sh '$(params.APP_NAME)' '$(params.IMAGE_NAME)' '$(tasks.build.results.IMAGE_DIGEST)'
+      workspaces:
+        - name: manifest_dir
+          workspace: pipeline-workspace

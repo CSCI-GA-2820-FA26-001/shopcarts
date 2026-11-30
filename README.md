@@ -339,30 +339,97 @@ bash k8s/verify.sh
 
 ## CD Pipeline (Tekton)
 
-`.tekton/` holds the CD pipeline that deploys the service to OpenShift (#57):
+The single `cd-pipeline` in `.tekton/pipeline.yaml` uses one shared source
+workspace and runs these stages:
 
-- `workspace.yaml`: the `pipeline-pvc` PersistentVolumeClaim that every task shares
-- `pipeline.yaml`: the `cd-pipeline` Pipeline, with the params `GIT_REPO`, `GIT_REF`, `APP_NAME`, `IMAGE_NAME` and `BASE_URL`, and the `pipeline-workspace` workspace
-- `tasks.yaml`: our custom tasks that aren't on Tekton Hub
-- `release-pipeline.yaml`: the separately runnable `shopcarts-release` Pipeline for an already built image and its matching source checkout
+1. `init`: clears the previous checkout from the workspace (#57).
+2. `clone`: checks out `GIT_REPO` at `GIT_REF` using `clone-source` (#61).
+3. `lint` and `tests`: run in parallel after clone. Lint runs Flake8 and Pylint;
+   tests run Pytest against a temporary Postgres sidecar and enforce 95% coverage
+   (#62, #58). Both mount the source read-only and write generated files to `/tmp`.
+4. `build`: waits for both checks, builds the Dockerfile, and pushes `IMAGE_NAME`
+   using the installed OpenShift `buildah` Task (#66). Its `IMAGE_DIGEST` and
+   `IMAGE_URL` results are also returned by the PipelineRun.
+5. `deploy`: runs after build, applies the image at
+   `$(tasks.build.results.IMAGE_DIGEST)`, and waits for the Deployment to become
+   Ready (#100). A rendering, apply, or rollout failure fails the PipelineRun.
 
-Follow the [post-build release guide](.tekton/RELEASE.md) to run the implemented release stages using a real image digest and a populated source workspace. It explains the required cluster setup, inputs, and execution command.
+### Prerequisites and execution
 
-The full `cd-pipeline` grows one task at a time through separate stories. It currently contains only `init`, which empties the shared workspace. A successful run of this skeleton means initialization succeeded; clone, lint, unit-test, and build stages still need integration. Do not run it against a PVC being used by `shopcarts-release`.
-
-To apply the manifests and exercise the initialization-only skeleton from your OpenShift project:
+Use the OpenShift project prepared by #65, with PostgreSQL storage,
+`postgres-secret`, `shopcarts-secret`, and the application's Route configured.
+The existing PipelineRun service account needs permission to push the image and
+apply the application manifests in that project. The cluster resolver must be
+enabled and able to read the installed `buildah` and `openshift-client` Tasks:
 
 ```bash
-oc apply -f .tekton/
-tkn pipeline start cd-pipeline \
-  -w name=pipeline-workspace,claimName=pipeline-pvc \
-  -p IMAGE_NAME=image-registry.openshift-image-registry.svc:5000/$(oc project -q)/shopcarts:latest \
-  -p BASE_URL=https://<your-route-host> \
-  --use-param-defaults --showlog
-tkn pipelinerun list
+oc get task buildah openshift-client -n openshift-pipelines
 ```
 
-`GIT_REPO`, `GIT_REF` and `APP_NAME` default to this repository, `master` and `shopcarts`. Without `--use-param-defaults`, `tkn` asks for each of them. After changing a file in `.tekton/`, run `oc apply -f .tekton/` again before the next run.
+The `openshift-client` Task must expose a `SCRIPT` parameter and a `manifest_dir`
+workspace mounted at `/workspace/manifest_dir`. Check the installed Task before
+the first run; catalog versions can differ. Deploy neither creates Secrets nor
+changes RBAC. Keep those resources outside `k8s/`.
+
+Apply the resources from the same revision that the run will clone:
+
+```bash
+oc apply -f .tekton/workspace.yaml -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
+```
+
+Set `GIT_REF` to that revision (a branch, tag, or full commit SHA), `IMAGE_NAME`
+to the full registry/repository/tag, `BASE_URL` to the test deployment's URL,
+and `PIPELINE_SERVICE_ACCOUNT` to the configured service account. For example,
+the OpenShift internal image name is
+`image-registry.openshift-image-registry.svc:5000/PROJECT/shopcarts:latest`.
+
+```bash
+tkn pipeline start cd-pipeline \
+  -w name=pipeline-workspace,claimName=pipeline-pvc \
+  -p GIT_REF="$GIT_REF" \
+  -p IMAGE_NAME="$IMAGE_NAME" \
+  -p BASE_URL="$BASE_URL" \
+  --serviceaccount "$PIPELINE_SERVICE_ACCOUNT" \
+  --use-param-defaults --showlog
+```
+
+`GIT_REPO` defaults to this public repository and `APP_NAME` to `shopcarts`.
+The clone task has no Git credentials. Do not run two PipelineRuns against the
+same `pipeline-pvc` at once: init clears it. Parallel lint/tests also require the
+cluster's Tekton workspace scheduling to support the ReadWriteOnce volume.
+
+### Deployment and verification
+
+The deploy stage runs `.tekton/scripts/deploy.sh` from the cloned checkout. It
+renders the new image locally before applying any resources, removes only the
+final image tag (preserving a registry port), and deploys
+`repository@sha256:<build-digest>`. The source manifests are unchanged.
+It applies nested manifests such as `k8s/postgres/`, retains Route manifests,
+and skips the local K3D `k8s/ingress.yaml`. Credentials and access grants in the
+apply directory are rejected. The Deployment and application container must
+both match `APP_NAME`; readiness has a 300-second timeout.
+
+`openshift-client` accepts a shell `SCRIPT`. Its application/image parameters
+must be trusted pipeline configuration and the digest must come from build;
+do not pass arbitrary webhook text into these parameters.
+
+Inspect a specific run rather than relying on PR approval or a green rollout:
+
+```bash
+tkn pipelinerun describe "$RUN_NAME"
+tkn pipelinerun logs "$RUN_NAME" -t build
+tkn pipelinerun logs "$RUN_NAME" -t deploy
+oc get deployment shopcarts -o jsonpath='{.spec.template.spec.containers[0].image}'
+```
+
+Check that the deployed image matches the PipelineRun's `IMAGE_DIGEST` exactly.
+Clone, lint, test, build, or deployment failure must fail the run and prevent
+the dependent stages from executing. The script's command-boundary tests run
+with `python -m unittest discover -s tests/tekton -v`; they supplement actual
+Tekton runs and do not prove OpenShift permissions or networking.
+
+The Deploy story builds on the team's #99, #104, #105, #106, and #107 PRs.
+Remote OpenShift acceptance remains pending until that environment is available.
 
 ## Project Structure
 
