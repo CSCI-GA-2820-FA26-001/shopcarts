@@ -6,6 +6,8 @@ These manifests deploy the Shopcarts service to the K3D cluster:
   readiness and liveness probes on `/health`
 - `service.yaml`: a ClusterIP Service on port 8080
 - `ingress.yaml`: routes `http://localhost:8080` to the Service through Traefik
+- `route.yaml`: OpenShift only, gives the Service a public HTTPS URL (#65). `make deploy`
+  doesn't apply it; see [OpenShift](../README.md#openshift) for the `oc` commands
 
 The database is the Postgres StatefulSet in [`postgres/`](postgres/README.md) (#38).
 
