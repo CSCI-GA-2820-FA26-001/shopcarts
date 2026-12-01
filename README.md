@@ -381,118 +381,105 @@ To redeploy after a change, run `oc start-build shopcarts --from-dir . --follow`
 
 ## CD Pipeline (Tekton)
 
-The single `cd-pipeline` in `.tekton/pipeline.yaml` uses one shared source
-workspace and runs these stages:
+`.tekton/` holds the CD pipeline that deploys the service to OpenShift (#57):
 
-1. `init`: clears the previous checkout from the workspace (#57).
-2. `clone`: checks out `GIT_REPO` at `GIT_REF` using `clone-source` (#61).
-3. `lint` and `tests`: run in parallel after clone. Lint runs Flake8 and Pylint;
-   tests run Pytest against a temporary Postgres sidecar and enforce 95% coverage
-   (#62, #58). Both mount the source read-only and write generated files to `/tmp`.
-4. `build`: waits for both checks, builds the Dockerfile, and pushes `IMAGE_NAME`
-   using the installed OpenShift `buildah` Task (#66). Its `IMAGE_DIGEST` and
-   `IMAGE_URL` results are also returned by the PipelineRun.
-5. `deploy`: runs after build, applies the image at
-   `$(tasks.build.results.IMAGE_DIGEST)`, and waits for the Deployment to become
-   Ready (#100). A rendering, apply, or rollout failure fails the PipelineRun.
-6. `bdd`: runs only after deploy succeeds, using the custom `behave` Task and
-   `BASE_URL` from this PipelineRun (#101). Any failed scenario fails the run.
+- `workspace.yaml`: the `pipeline-pvc` PersistentVolumeClaim that every task shares
+- `pipeline.yaml`: the `cd-pipeline` Pipeline, with the params `GIT_REPO`, `GIT_REF`, `APP_NAME`, `IMAGE_NAME` and `BASE_URL`, and the `pipeline-workspace` workspace
+- `tasks.yaml`: our custom tasks that aren't on Tekton Hub
+
+Each task is added by its own story, so the pipeline grows one task at a time. So far it has:
+
+1. `init`: empties the workspace, because the PVC keeps the files of the last run
+2. `clone`: clones `GIT_REPO` at `GIT_REF` into the root of the workspace (#61). It uses our `clone-source` task from `tasks.yaml`, so there is nothing to install from Tekton Hub
+3. `lint`: installs the dev dependencies of `Pipfile.lock` and runs `make lint` (Flake8 and Pylint) on the cloned source code (#62). It runs right after `clone`, in parallel with `tests`
+4. `tests`: runs `make test` on the cloned source code against a Postgres 15 sidecar (#58). It also starts right after `clone`, so it runs at the same time as `lint`
+5. `build`: builds the `Dockerfile` from the cloned source code with the `buildah` task of OpenShift Pipelines and pushes the image to `IMAGE_NAME` (#66). It runs only when both `lint` and `tests` pass
+6. `deploy`: applies the manifests of `k8s/` with the image that `build` pushed, by its digest, and waits until the Deployment is Ready (#100). It runs only when `build` passes
+7. `bdd`: runs the BDD scenarios of `features/` against `BASE_URL` with the `behave` task from `tasks.yaml` (#101). It runs only when `deploy` passes
 
 ```text
 init -> clone -> lint  --+
-             -> tests --+-> build -> deploy -> bdd
+              -> tests --+-> build -> deploy -> bdd
 ```
 
-### Prerequisites and execution
-
-Use the OpenShift project prepared by #65, with PostgreSQL storage,
-`postgres-secret`, `shopcarts-secret`, and the application's Route configured.
-The existing PipelineRun service account needs permission to push the image and
-apply the application manifests in that project. The cluster resolver must be
-enabled and able to read the installed `buildah` and `openshift-client` Tasks:
+To apply the files and start a run from your OpenShift project:
 
 ```bash
-oc get task buildah openshift-client -n openshift-pipelines
-```
-
-The `openshift-client` Task must expose a `SCRIPT` parameter and a `manifest_dir`
-workspace mounted at `/workspace/manifest_dir`. Check the installed Task before
-the first run; catalog versions can differ. Deploy neither creates Secrets nor
-changes RBAC. Keep those resources outside `k8s/`.
-
-Apply the resources from the same revision that the run will clone:
-
-```bash
-oc apply -f .tekton/workspace.yaml -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
-```
-
-Set `GIT_REF` to that revision (a branch, tag, or full commit SHA), `IMAGE_NAME`
-to the full registry/repository/tag, `BASE_URL` to the test deployment's URL,
-and `PIPELINE_SERVICE_ACCOUNT` to the configured service account. Use an isolated
-test deployment: the BDD fixtures delete shopcarts between scenarios. For example,
-the OpenShift internal image name is
-`image-registry.openshift-image-registry.svc:5000/PROJECT/shopcarts:latest`.
-
-```bash
+oc apply -f .tekton/
 tkn pipeline start cd-pipeline \
   -w name=pipeline-workspace,claimName=pipeline-pvc \
-  -p GIT_REF="$GIT_REF" \
-  -p IMAGE_NAME="$IMAGE_NAME" \
-  -p BASE_URL="$BASE_URL" \
-  --serviceaccount "$PIPELINE_SERVICE_ACCOUNT" \
+  -p IMAGE_NAME=image-registry.openshift-image-registry.svc:5000/$(oc project -q)/shopcarts:latest \
+  -p BASE_URL=https://<your-route-host> \
   --use-param-defaults --showlog
+tkn pipelinerun list
 ```
 
-`GIT_REPO` defaults to this public repository and `APP_NAME` to `shopcarts`.
-The clone task has no Git credentials. Do not run two PipelineRuns against the
-same `pipeline-pvc` at once: init clears it. Parallel lint/tests also require the
-cluster's Tekton workspace scheduling to support the ReadWriteOnce volume.
+`GIT_REPO`, `GIT_REF` and `APP_NAME` default to this repository, `master` and `shopcarts`. Without `--use-param-defaults`, `tkn` asks for each of them. After changing a file in `.tekton/`, run `oc apply -f .tekton/` again before the next run.
 
-### Deployment and verification
+`GIT_REF` can be a branch, a tag or a full commit SHA (not a short one). The repository must be public, because the pipeline has no Git credentials. To build another branch, add `-p GIT_REF=<branch>` to the command.
 
-The deploy stage runs `.tekton/scripts/deploy.sh` from the cloned checkout. It
-renders the new image locally before applying any resources, removes only the
-final image tag (preserving a registry port), and deploys
-`repository@sha256:<build-digest>`. The source manifests are unchanged.
-It applies nested manifests such as `k8s/postgres/`, retains Route manifests,
-and skips the local K3D `k8s/ingress.yaml`. Credentials and access grants in the
-apply directory are rejected. The Deployment and application container must
-both match `APP_NAME`; readiness has a 300-second timeout.
-
-`openshift-client` accepts a shell `SCRIPT`. Its application/image parameters
-must be trusted pipeline configuration and the digest must come from build;
-do not pass arbitrary webhook text into these parameters.
-
-Inspect a specific run rather than relying on PR approval or a green rollout:
+To check the clone of the last run:
 
 ```bash
-tkn pipelinerun describe "$RUN_NAME"
-tkn pipelinerun logs "$RUN_NAME" -t build
-tkn pipelinerun logs "$RUN_NAME" -t deploy
-tkn pipelinerun logs "$RUN_NAME" -t bdd
-oc get deployment shopcarts -o jsonpath='{.spec.template.spec.containers[0].image}'
+tkn pipelinerun describe --last        # every task succeeded
+tkn pipelinerun logs --last -t clone
 ```
 
-Check that the deployed image matches the PipelineRun's `IMAGE_DIGEST` exactly.
-Clone, lint, test, build, or deployment failure must fail the run and prevent
-the dependent stages from executing. The script's command-boundary tests run
-with `python -m unittest discover -s tests/tekton -v`; they supplement actual
-Tekton runs and do not prove OpenShift permissions or networking.
+The log ends with the commit that was checked out and the files of the repository. Compare the commit with `git ls-remote https://github.com/CSCI-GA-2820-FA26-001/shopcarts.git master`.
 
-The `behave` Task uses `quay.io/rofrano/pipeline-selenium:sp26` and passes
-`BASE_URL` into the runner's environment. `.tekton/scripts/run-bdd.sh` verifies
-Pipfile.lock and installs its exact hashed package set in a temporary virtual
-environment; source is read-only and caches stay under `/tmp`. It then runs
-the existing browser scenarios, preserving Behave's exit status. It does not
-require root or change the container's home directory.
+To check that a bad repository or revision stops the pipeline, start a run with `-p GIT_REF=no-such-branch` or `-p GIT_REPO=https://github.com/CSCI-GA-2820-FA26-001/no-such-repo.git`. `clone` and the run both fail, and the tasks that run after `clone` are skipped.
 
-Verify both failure paths in a disposable environment: failed deployment must
-skip BDD entirely, and a deliberately failing BDD scenario must fail the entire
-PipelineRun. A successful build or rollout alone is insufficient.
+A later task reads the source code with `runAfter: [clone]` and `pipeline-workspace` bound to its own workspace. The repository is at the root of that workspace. The commit is available to it as `$(tasks.clone.results.commit)`.
 
-The Deploy and BDD stories build on the team's #99, #104, #105, #106, and #107
-PRs. They now extend `cd-pipeline`; no separate release pipeline is needed.
-Remote OpenShift acceptance remains pending until that environment is available.
+To see the results of the lint checks of the last run:
+
+```bash
+tkn pipelinerun logs --last -t lint
+```
+
+Any Flake8 or Pylint finding fails `lint` and the run. The build (#66) has to list `lint` in its `runAfter`, so that a lint failure also stops the build and the deployment. To try a failure, push a branch with an unused import and start a run with `-p GIT_REF=<branch>`.
+
+To see the results of the unit tests of the last run:
+
+```bash
+tkn pipelinerun logs --last -t tests
+```
+
+`tests` runs the same command as CI, `make test`, so a failed test or a coverage below 95% fails the task and the run. The tests use a `postgres:15-alpine` sidecar in the same pod, with the `testdb` database on `localhost:5432`, so they need no Secret and leave no data behind. Like `lint`, the task gets the workspace read-only and writes its virtual environment, `.coverage` and caches to `/tmp`. To try a failure, push a branch with a broken assertion and start a run with `-p GIT_REF=<branch>`; `tests` fails and the tasks after it are skipped.
+
+To check the image of the last run:
+
+```bash
+tkn pipelinerun describe --last         # the IMAGE_DIGEST and IMAGE_URL results
+tkn pipelinerun logs --last -t build
+oc get imagestream shopcarts            # the new image, tagged latest
+oc get istag shopcarts:latest -o jsonpath='{.image.metadata.name}'   # the same digest
+```
+
+`build` uses the `buildah` Task that OpenShift Pipelines installs in the `openshift-pipelines` namespace, through the cluster resolver, so there is nothing to install. Check that it is there with `oc get task buildah -n openshift-pipelines`. With `IMAGE_NAME` set to `image-registry.openshift-image-registry.svc:5000/$(oc project -q)/shopcarts:latest`, it pushes to the internal registry of your own project, and the registry creates the `shopcarts` ImageStream on the first push. The `pipeline` ServiceAccount that runs the tasks can already push to its own project, so no push Secret is needed.
+
+The pipeline returns the `IMAGE_DIGEST` and `IMAGE_URL` results of `build`. The deploy task (#100) reads the digest as `$(tasks.build.results.IMAGE_DIGEST)` and deploys that exact image instead of the `latest` tag.
+
+If `lint` or `tests` fails, `build` is skipped and no image is pushed. If the Dockerfile doesn't build, `build` and the run fail and the tasks after it are skipped.
+
+To check the deployment of the last run:
+
+```bash
+tkn pipelinerun logs --last -t deploy
+tkn pipelinerun describe --last         # the IMAGE_DIGEST result
+oc get deployment shopcarts -o jsonpath='{.spec.template.spec.containers[0].image}'; echo   # ends with the same digest
+oc get pods -l app=shopcarts            # both replicas are Ready
+```
+
+`deploy` uses the `openshift-client` Task of OpenShift Pipelines, through the cluster resolver like `build`. Check that both are there with `oc get task buildah openshift-client -n openshift-pipelines`. It runs `.tekton/scripts/deploy.sh` from the cloned source code, which applies `k8s/` (with `k8s/postgres/` and the Route of [OpenShift](#openshift), but without the K3D `ingress.yaml`) and sets the image to the repository of `IMAGE_NAME` at `IMAGE_DIGEST`, so it deploys exactly the image of this run and not whatever `latest` points to. It never creates Secrets or changes permissions, so the Secrets of [OpenShift](#openshift) have to exist first. If the apply fails or the Deployment isn't Ready within 300 seconds, `deploy` and the run fail and `bdd` is skipped. The tests in `tests/tekton/` check these cases without a cluster, and `make test` runs them with the other unit tests.
+
+To see the results of the BDD tests of the last run:
+
+```bash
+tkn pipelinerun logs --last -t bdd
+```
+
+`bdd` uses `quay.io/rofrano/pipeline-selenium:sp26`, the same image as `lint` and `tests`. `.tekton/scripts/run-bdd.sh` installs the hashed packages of `Pipfile.lock` in a virtual environment in `/tmp` and runs `behave` with `BASE_URL`, so any failed scenario fails `bdd` and the run. The scenarios delete all shopcarts before each one, so `BASE_URL` should point to a deployment whose data we don't need to keep.
 
 ### Run the pipeline on every push to master
 
