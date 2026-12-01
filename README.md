@@ -379,11 +379,128 @@ OpenShift runs every container with a random user ID instead of the one in the i
 
 To redeploy after a change, run `oc start-build shopcarts --from-dir . --follow` and `oc rollout restart deployment/shopcarts`.
 
+## CD Pipeline (Tekton)
+
+`.tekton/` holds the CD pipeline that deploys the service to OpenShift (#57):
+
+- `workspace.yaml`: the `pipeline-pvc` PersistentVolumeClaim that every task shares
+- `pipeline.yaml`: the `cd-pipeline` Pipeline, with the params `GIT_REPO`, `GIT_REF`, `APP_NAME`, `IMAGE_NAME` and `BASE_URL`, and the `pipeline-workspace` workspace
+- `tasks.yaml`: our custom tasks that aren't on Tekton Hub
+
+Each task is added by its own story, so the pipeline grows one task at a time. So far it has:
+
+1. `init`: empties the workspace, because the PVC keeps the files of the last run
+2. `clone`: clones `GIT_REPO` at `GIT_REF` into the root of the workspace (#61). It uses our `clone-source` task from `tasks.yaml`, so there is nothing to install from Tekton Hub
+3. `lint`: installs the dev dependencies of `Pipfile.lock` and runs `make lint` (Flake8 and Pylint) on the cloned source code (#62). It runs right after `clone`, in parallel with `tests`
+4. `tests`: runs `make test` on the cloned source code against a Postgres 15 sidecar (#58). It also starts right after `clone`, so it runs at the same time as `lint`
+5. `build`: builds the `Dockerfile` from the cloned source code with the `buildah` task of OpenShift Pipelines and pushes the image to `IMAGE_NAME` (#66). It runs only when both `lint` and `tests` pass
+
+To apply the files and start a run from your OpenShift project:
+
+```bash
+oc apply -f .tekton/
+tkn pipeline start cd-pipeline \
+  -w name=pipeline-workspace,claimName=pipeline-pvc \
+  -p IMAGE_NAME=image-registry.openshift-image-registry.svc:5000/$(oc project -q)/shopcarts:latest \
+  -p BASE_URL=https://<your-route-host> \
+  --use-param-defaults --showlog
+tkn pipelinerun list
+```
+
+`GIT_REPO`, `GIT_REF` and `APP_NAME` default to this repository, `master` and `shopcarts`. Without `--use-param-defaults`, `tkn` asks for each of them. After changing a file in `.tekton/`, run `oc apply -f .tekton/` again before the next run.
+
+`GIT_REF` can be a branch, a tag or a full commit SHA (not a short one). The repository must be public, because the pipeline has no Git credentials. To build another branch, add `-p GIT_REF=<branch>` to the command.
+
+To check the clone of the last run:
+
+```bash
+tkn pipelinerun describe --last        # init, clone and lint succeeded
+tkn pipelinerun logs --last -t clone
+```
+
+The log ends with the commit that was checked out and the files of the repository. Compare the commit with `git ls-remote https://github.com/CSCI-GA-2820-FA26-001/shopcarts.git master`.
+
+To check that a bad repository or revision stops the pipeline, start a run with `-p GIT_REF=no-such-branch` or `-p GIT_REPO=https://github.com/CSCI-GA-2820-FA26-001/no-such-repo.git`. `clone` and the run both fail, and the tasks that run after `clone` are skipped.
+
+A later task reads the source code with `runAfter: [clone]` and `pipeline-workspace` bound to its own workspace. The repository is at the root of that workspace. The commit is available to it as `$(tasks.clone.results.commit)`.
+
+To see the results of the lint checks of the last run:
+
+```bash
+tkn pipelinerun logs --last -t lint
+```
+
+Any Flake8 or Pylint finding fails `lint` and the run. The build (#66) has to list `lint` in its `runAfter`, so that a lint failure also stops the build and the deployment. To try a failure, push a branch with an unused import and start a run with `-p GIT_REF=<branch>`.
+
+To see the results of the unit tests of the last run:
+
+```bash
+tkn pipelinerun logs --last -t tests
+```
+
+`tests` runs the same command as CI, `make test`, so a failed test or a coverage below 95% fails the task and the run. The tests use a `postgres:15-alpine` sidecar in the same pod, with the `testdb` database on `localhost:5432`, so they need no Secret and leave no data behind. Like `lint`, the task gets the workspace read-only and writes its virtual environment, `.coverage` and caches to `/tmp`. To try a failure, push a branch with a broken assertion and start a run with `-p GIT_REF=<branch>`; `tests` fails and the tasks after it are skipped.
+
+To check the image of the last run:
+
+```bash
+tkn pipelinerun describe --last         # the IMAGE_DIGEST and IMAGE_URL results
+tkn pipelinerun logs --last -t build
+oc get imagestream shopcarts            # the new image, tagged latest
+oc get istag shopcarts:latest -o jsonpath='{.image.metadata.name}'   # the same digest
+```
+
+`build` uses the `buildah` Task that OpenShift Pipelines installs in the `openshift-pipelines` namespace, through the cluster resolver, so there is nothing to install. Check that it is there with `oc get task buildah -n openshift-pipelines`. With `IMAGE_NAME` set to `image-registry.openshift-image-registry.svc:5000/$(oc project -q)/shopcarts:latest`, it pushes to the internal registry of your own project, and the registry creates the `shopcarts` ImageStream on the first push. The `pipeline` ServiceAccount that runs the tasks can already push to its own project, so no push Secret is needed.
+
+The pipeline returns the `IMAGE_DIGEST` and `IMAGE_URL` results of `build`. The deploy task (#100) reads the digest as `$(tasks.build.results.IMAGE_DIGEST)` and deploys that exact image instead of the `latest` tag.
+
+If `lint` or `tests` fails, `build` is skipped and no image is pushed. If the Dockerfile doesn't build, `build` and the run fail and the tasks after it are skipped.
+
+### Run the pipeline on every push to master
+
+`.tekton/events/` starts `cd-pipeline` automatically when GitHub sends a push event for `master` (#76):
+
+- `event_listener.yaml`: the `cd-listener` EventListener. Its `github` interceptor rejects any request that isn't signed with the webhook secret, and its `cel` interceptor drops pushes to other branches, to other repositories, and branch deletions
+- `trigger_binding.yaml`: `cd-binding` takes the repository URL and the SHA of the pushed commit (`after`) from the event, so the run builds exactly that commit
+- `project_binding.yaml`: `cd-project-binding` holds `IMAGE_NAME` and `BASE_URL`, which depend on the project
+- `trigger_template.yaml`: `cd-template` creates the PipelineRun on the shared `pipeline-pvc` workspace
+- `route.yaml`: the public HTTPS URL of the EventListener, for the webhook
+
+Set it up once per project, after `oc apply -f .tekton/` and the Route of the service (see [OpenShift](#openshift)):
+
+```bash
+# The secret that GitHub signs each webhook request with
+oc get secret github-webhook-secret || oc create secret generic github-webhook-secret   --from-literal=secretToken="$(python3 -c 'import secrets; print(secrets.token_hex(20))')"
+
+oc apply -f .tekton/events/
+# project_binding.yaml has placeholders, so apply it again with the values of this project
+sed -e "s|<project>|$(oc project -q)|"     -e "s|<route-host>|$(oc get route shopcarts -o jsonpath='{.spec.host}')|"     .tekton/events/project_binding.yaml | oc apply -f -
+
+oc get eventlistener cd-listener          # wait until AVAILABLE is True
+echo "https://$(oc get route el-cd-listener -o jsonpath='{.spec.host}')"
+oc get secret github-webhook-secret -o jsonpath='{.data.secretToken}' | base64 -d; echo
+```
+
+Then add the webhook in GitHub, which needs Admin access to the repository: **Settings > Webhooks > Add webhook**, with the EventListener URL above as the Payload URL, `application/json` as the Content type, the secret above as the Secret, and **Just the push event**. GitHub shows a green check next to each delivery that the EventListener accepted.
+
+To check the trigger without pushing, send a signed push event yourself:
+
+```bash
+bash .tekton/events/send-test-push.sh master        # starts a run of the current master commit
+bash .tekton/events/send-test-push.sh some-branch   # starts nothing
+tkn pipelinerun list
+tkn pipelinerun describe --last                     # GIT_REF is the pushed SHA
+```
+
+A request without the right signature gets an error back and starts nothing. If a push starts no run, look at `oc logs deployment/el-cd-listener`.
+
+All the runs share `pipeline-pvc`, so two pushes to master in a row start two runs on the same workspace. Wait for the first run to finish, or cancel it with `tkn pipelinerun cancel`, before pushing again.
+
 ## Project Structure
 
 ```text
 shopcarts/
 ├── .devcontainer/          # VS Code development environment
+├── .tekton/                # Tekton CD pipeline, its tasks and workspace
 ├── service/
 │   ├── __init__.py         # Flask application initialization
 │   ├── config.py           # Application configuration
