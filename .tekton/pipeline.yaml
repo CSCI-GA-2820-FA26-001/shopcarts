@@ -63,10 +63,17 @@ spec:
         steps:
           - name: clean-workspace
             image: quay.io/rofrano/python:3.12-slim
+            env:
+              - name: PIPELINE_GIT_REPO
+                value: $(params.GIT_REPO)
+              - name: PIPELINE_GIT_REF
+                value: $(params.GIT_REF)
+              - name: PIPELINE_IMAGE_NAME
+                value: $(params.IMAGE_NAME)
             script: |
               #!/bin/sh
               set -e
-              echo "Building $(params.GIT_REPO) at $(params.GIT_REF) into $(params.IMAGE_NAME)"
+              printf "Building %s at %s into %s\n" "$PIPELINE_GIT_REPO" "$PIPELINE_GIT_REF" "$PIPELINE_IMAGE_NAME"
               echo "Removing the files of the last run from $(workspaces.source.path)"
               find "$(workspaces.source.path)" -mindepth 1 -delete
               ls -la "$(workspaces.source.path)"
@@ -131,4 +138,26 @@ spec:
           value: .
       workspaces:
         - name: source
+          workspace: pipeline-workspace
+    - name: deploy
+      runAfter:
+        - build
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: openshift-client
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: SCRIPT
+          value: |
+            #!/bin/sh
+            set -eu
+            cd /workspace/manifest_dir
+            sh .tekton/scripts/deploy.sh '$(params.APP_NAME)' '$(params.IMAGE_NAME)' '$(tasks.build.results.IMAGE_DIGEST)'
+      workspaces:
+        - name: manifest_dir
           workspace: pipeline-workspace
