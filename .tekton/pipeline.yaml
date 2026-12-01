@@ -161,3 +161,14 @@ spec:
       workspaces:
         - name: manifest_dir
           workspace: pipeline-workspace
+    - name: bdd
+      runAfter:
+        - deploy
+      taskRef:
+        name: behave
+      params:
+        - name: BASE_URL
+          value: $(params.BASE_URL)
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace

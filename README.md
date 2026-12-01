@@ -395,6 +395,13 @@ workspace and runs these stages:
 5. `deploy`: runs after build, applies the image at
    `$(tasks.build.results.IMAGE_DIGEST)`, and waits for the Deployment to become
    Ready (#100). A rendering, apply, or rollout failure fails the PipelineRun.
+6. `bdd`: runs only after deploy succeeds, using the custom `behave` Task and
+   `BASE_URL` from this PipelineRun (#101). Any failed scenario fails the run.
+
+```text
+init -> clone -> lint  --+
+             -> tests --+-> build -> deploy -> bdd
+```
 
 ### Prerequisites and execution
 
@@ -421,7 +428,8 @@ oc apply -f .tekton/workspace.yaml -f .tekton/tasks.yaml -f .tekton/pipeline.yam
 
 Set `GIT_REF` to that revision (a branch, tag, or full commit SHA), `IMAGE_NAME`
 to the full registry/repository/tag, `BASE_URL` to the test deployment's URL,
-and `PIPELINE_SERVICE_ACCOUNT` to the configured service account. For example,
+and `PIPELINE_SERVICE_ACCOUNT` to the configured service account. Use an isolated
+test deployment: the BDD fixtures delete shopcarts between scenarios. For example,
 the OpenShift internal image name is
 `image-registry.openshift-image-registry.svc:5000/PROJECT/shopcarts:latest`.
 
@@ -461,6 +469,7 @@ Inspect a specific run rather than relying on PR approval or a green rollout:
 tkn pipelinerun describe "$RUN_NAME"
 tkn pipelinerun logs "$RUN_NAME" -t build
 tkn pipelinerun logs "$RUN_NAME" -t deploy
+tkn pipelinerun logs "$RUN_NAME" -t bdd
 oc get deployment shopcarts -o jsonpath='{.spec.template.spec.containers[0].image}'
 ```
 
@@ -470,7 +479,19 @@ the dependent stages from executing. The script's command-boundary tests run
 with `python -m unittest discover -s tests/tekton -v`; they supplement actual
 Tekton runs and do not prove OpenShift permissions or networking.
 
-The Deploy story builds on the team's #99, #104, #105, #106, and #107 PRs.
+The `behave` Task uses `quay.io/rofrano/pipeline-selenium:sp26` and passes
+`BASE_URL` into the runner's environment. `.tekton/scripts/run-bdd.sh` verifies
+Pipfile.lock and installs its exact hashed package set in a temporary virtual
+environment; source is read-only and caches stay under `/tmp`. It then runs
+the existing browser scenarios, preserving Behave's exit status. It does not
+require root or change the container's home directory.
+
+Verify both failure paths in a disposable environment: failed deployment must
+skip BDD entirely, and a deliberately failing BDD scenario must fail the entire
+PipelineRun. A successful build or rollout alone is insufficient.
+
+The Deploy and BDD stories build on the team's #99, #104, #105, #106, and #107
+PRs. They now extend `cd-pipeline`; no separate release pipeline is needed.
 Remote OpenShift acceptance remains pending until that environment is available.
 
 ### Run the pipeline on every push to master
