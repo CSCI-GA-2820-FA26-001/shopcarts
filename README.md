@@ -155,6 +155,7 @@ An item contains:
 - The service assigns resource IDs; an item cannot be moved to another shopcart by specifying `shopcart_id` in its request body.
 - `400 Bad Request` is returned for invalid resource data.
 - `404 Not Found` is returned when a requested shopcart or item does not exist, or when an item does not belong to the specified shopcart. DELETE is the exception: it is idempotent, so it returns `204 No Content` even when the resource doesn't exist.
+- Every 404 message names the missing ids: `Shopcart with id '<id>' could not be found.` or `Item with id '<item_id>' could not be found in Shopcart '<id>'.`
 - Checking out an empty shopcart returns `400 Bad Request`.
 - `405 Method Not Allowed` is returned for unsupported HTTP methods; `415 Unsupported Media Type` is returned for unsupported request media types.
 - Unknown fields in Shopcart and Item JSON request bodies are rejected with 400 Bad Request. Server-managed fields such as id remain handled according to their existing rules.
@@ -299,7 +300,7 @@ behave
 | `WAIT_SECONDS` | `30` | How long a step waits for the page |
 | `DRIVER` | `chrome` | `chrome` or `firefox` |
 
-Each scenario starts with `Given the following shopcarts`, which deletes every shopcart through the REST API and creates one per table row. `Given the following items in the shopcart of customer "<user_id>"` adds items to that customer's shopcart. The browser steps in `features/steps/web_steps.py` find fields and buttons by their label: the "User ID" field is `shopcart_user_id` and the "Search" button is `search-btn`. Every button handler on the page empties the `flash_message` when it is pressed and sets it when its request finishes, so `I should not see "<user_id>" in the results` waits for that message before it reads the table.
+Each scenario starts with `Given the following shopcarts`, which deletes every shopcart through the REST API and creates one per table row. `Given the following items in the shopcart of customer "<user_id>"` adds items to that customer's shopcart. These two steps only set up the data: every When and Then step goes through the admin page, so a scenario never checks its result by calling the API. The browser steps in `features/steps/web_steps.py` find fields and buttons by their label: the "User ID" field is `shopcart_user_id` and the "Search" button is `search-btn`. Every button handler on the page empties the `flash_message` when it is pressed and sets it when its request finishes, so `I should not see "<user_id>" in the results` waits for that message before it reads the table.
 
 ### Available Development Commands
 
@@ -313,7 +314,7 @@ Each scenario starts with `Given the following shopcarts`, which deletes every s
 | `make build` | Build the `cluster-registry:5000/shopcarts:1.0` image |
 | `make cluster` | Create the local K3D cluster with a registry |
 | `make push` | Push the image to the cluster registry |
-| `make deploy` | Apply the manifests in `k8s/` |
+| `make deploy` | Create the Secrets if they don't exist yet, then apply the manifests in `k8s/` |
 
 ## Docker and Kubernetes
 
@@ -328,7 +329,7 @@ docker run --rm --network host -e DATABASE_URI="$DATABASE_URI" cluster-registry:
 
 The Dev Container already sets `DATABASE_URI` to its Postgres database, and `--network host` lets the container reach it as `postgres`. To use another database, set it in quotes, for example `-e DATABASE_URI="postgresql+psycopg://postgres:pgs3cr3t@postgres:5432/postgres"`.
 
-`k8s/` deploys the service and its Postgres database to the K3D cluster, reachable at http://localhost:8080 through an Ingress. See [k8s/README.md](k8s/README.md) for the full steps, including the Secrets to create once:
+`k8s/` deploys the service and its Postgres database to the K3D cluster, reachable at http://localhost:8080 through an Ingress. `make deploy` creates the Secrets the first time it runs, so these commands are all it takes. See [k8s/README.md](k8s/README.md) for the details:
 
 ```bash
 make cluster
