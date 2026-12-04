@@ -411,11 +411,16 @@ tkn pipeline start cd-pipeline \
   -w name=pipeline-workspace,claimName=pipeline-pvc \
   -p IMAGE_NAME=image-registry.openshift-image-registry.svc:5000/$(oc project -q)/shopcarts:latest \
   -p BASE_URL=https://<your-route-host> \
+  --serviceaccount pipeline \
   --use-param-defaults --showlog
 tkn pipelinerun list
 ```
 
 `GIT_REPO`, `GIT_REF` and `APP_NAME` default to this repository, `master` and `shopcarts`. Without `--use-param-defaults`, `tkn` asks for each of them. After changing a file in `.tekton/`, run `oc apply -f .tekton/` again before the next run.
+
+The run uses the `pipeline` ServiceAccount that OpenShift Pipelines creates in each project, the same one the webhook trigger uses. It can push to the project's registry and apply the manifests of `deploy`. With another ServiceAccount, give it those permissions first.
+
+Start only one run at a time: every run shares `pipeline-pvc`, and `init` of a new run empties it while the other run still reads it. Wait for the last run to finish, or cancel it with `tkn pipelinerun cancel`.
 
 `GIT_REF` can be a branch, a tag or a full commit SHA (not a short one). The repository must be public, because the pipeline has no Git credentials. To build another branch, add `-p GIT_REF=<branch>` to the command.
 
@@ -438,7 +443,7 @@ To see the results of the lint checks of the last run:
 tkn pipelinerun logs --last -t lint
 ```
 
-Any Flake8 or Pylint finding fails `lint` and the run. The build (#66) has to list `lint` in its `runAfter`, so that a lint failure also stops the build and the deployment. To try a failure, push a branch with an unused import and start a run with `-p GIT_REF=<branch>`.
+Any Flake8 or Pylint finding fails `lint` and the run. `build` has `runAfter: [lint, tests]`, so a `lint` failure skips `build`, `deploy` and `bdd`. To try a failure, push a branch with an unused import and start a run with `-p GIT_REF=<branch>`.
 
 To see the results of the unit tests of the last run:
 
@@ -472,7 +477,9 @@ oc get deployment shopcarts -o jsonpath='{.spec.template.spec.containers[0].imag
 oc get pods -l app=shopcarts            # both replicas are Ready
 ```
 
-`deploy` uses the `openshift-client` Task of OpenShift Pipelines, through the cluster resolver like `build`. Check that both are there with `oc get task buildah openshift-client -n openshift-pipelines`. It runs `.tekton/scripts/deploy.sh` from the cloned source code, which applies `k8s/` (with `k8s/postgres/` and the Route of [OpenShift](#openshift), but without the K3D `ingress.yaml`) and sets the image to the repository of `IMAGE_NAME` at `IMAGE_DIGEST`, so it deploys exactly the image of this run and not whatever `latest` points to. It never creates Secrets or changes permissions, so the Secrets of [OpenShift](#openshift) have to exist first. If the apply fails or the Deployment isn't Ready within 300 seconds, `deploy` and the run fail and `bdd` is skipped. The tests in `tests/tekton/` check these cases without a cluster, and `make test` runs them with the other unit tests.
+`deploy` uses the `openshift-client` Task of OpenShift Pipelines, through the cluster resolver like `build`. Check that both are there with `oc get task buildah openshift-client -n openshift-pipelines`. It runs `.tekton/scripts/deploy.sh` from the cloned source code, which applies `k8s/` (with `k8s/postgres/` and the Route of [OpenShift](#openshift), but without the K3D `ingress.yaml`) and sets the image to the repository of `IMAGE_NAME` at `IMAGE_DIGEST`, so it deploys exactly the image of this run and not whatever `latest` points to. It never creates Secrets or changes permissions: it fails before applying anything if `k8s/` holds a Secret, a ServiceAccount, a Role or a RoleBinding (or their cluster versions) or a Namespace, so the Secrets of [OpenShift](#openshift) have to exist first. If the apply fails or the Deployment isn't Ready within 300 seconds, `deploy` and the run fail and `bdd` is skipped. The tests in `tests/tekton/` check these cases without a cluster, and `make test` runs them with the other unit tests.
+
+`openshift-client` runs its `SCRIPT` parameter as a shell script, and `deploy` puts `APP_NAME`, `IMAGE_NAME` and the digest of `build` into it. Never pass text from a webhook into these values. The trigger (#76) only takes `GIT_REPO` and `GIT_REF` from the push event, and `deploy.sh` also rejects values with unexpected characters.
 
 To see the results of the BDD tests of the last run:
 
