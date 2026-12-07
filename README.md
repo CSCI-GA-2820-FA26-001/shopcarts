@@ -387,8 +387,10 @@ To redeploy after a change, run `oc start-build shopcarts --from-dir . --follow`
 - `workspace.yaml`: the `pipeline-pvc` PersistentVolumeClaim that every task shares
 - `pipeline.yaml`: the `cd-pipeline` Pipeline, with the params `GIT_REPO`, `GIT_REF`, `APP_NAME`, `IMAGE_NAME` and `BASE_URL`, and the `pipeline-workspace` workspace
 - `tasks.yaml`: our custom tasks that aren't on Tekton Hub
+- `scripts/`: the scripts that `deploy` and `bdd` run from the cloned source code
+- `events/`: the EventListener, TriggerBinding, TriggerTemplate and Route that start a run on every push to master
 
-Each task is added by its own story, so the pipeline grows one task at a time. So far it has:
+Each task was added by its own story. The pipeline has these tasks:
 
 1. `init`: empties the workspace, because the PVC keeps the files of the last run
 2. `clone`: clones `GIT_REPO` at `GIT_REF` into the root of the workspace (#61). It uses our `clone-source` task from `tasks.yaml`, so there is nothing to install from Tekton Hub
@@ -534,7 +536,15 @@ All the runs share `pipeline-pvc`, so two pushes to master in a row start two ru
 ```text
 shopcarts/
 ├── .devcontainer/          # VS Code development environment
-├── .tekton/                # Tekton CD pipeline, its tasks and workspace
+├── .github/
+│   ├── ISSUE_TEMPLATE/     # Templates for stories and bugs
+│   └── workflows/ci.yml    # CI: lint and unit tests for master and its pull requests
+├── .tekton/
+│   ├── pipeline.yaml       # The cd-pipeline Pipeline
+│   ├── tasks.yaml          # Our custom tasks: clone-source, lint, tests and behave
+│   ├── workspace.yaml      # The pipeline-pvc workspace that every task shares
+│   ├── scripts/            # deploy.sh and run-bdd.sh, run by the deploy and bdd tasks
+│   └── events/             # Webhook trigger: EventListener, bindings, template and Route
 ├── service/
 │   ├── __init__.py         # Flask application initialization
 │   ├── config.py           # Application configuration
@@ -550,8 +560,18 @@ shopcarts/
 │   ├── factories.py        # Test data factories
 │   ├── test_cli_commands.py
 │   ├── test_models.py
-│   └── test_routes.py
-├── k8s/                    # Kubernetes manifests for the service and Postgres
+│   ├── test_routes.py
+│   ├── test_update_item.py
+│   └── tekton/             # Tests for deploy.sh and run-bdd.sh, without a cluster
+├── k8s/
+│   ├── deployment.yaml     # The shopcarts Deployment
+│   ├── service.yaml        # Its ClusterIP Service
+│   ├── ingress.yaml        # K3D only: http://localhost:8080
+│   ├── route.yaml          # OpenShift only: the public HTTPS URL
+│   ├── postgres/           # The Postgres StatefulSet and Service
+│   ├── verify.sh           # Checks the deployment on K3D
+│   └── verify-openshift.sh # Checks the deployment on OpenShift
+├── config/                 # K3D registry settings
 ├── wsgi.py                 # Application entry point
 ├── Dockerfile              # Container image for the service
 ├── Procfile                # Application process configuration
